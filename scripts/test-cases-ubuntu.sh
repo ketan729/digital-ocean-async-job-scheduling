@@ -9,6 +9,7 @@
 set -euo pipefail
 
 BASE="${BASE:-http://127.0.0.1}"
+export BASE
 need() { command -v "$1" >/dev/null || { echo "missing dependency: $1"; exit 1; }; }
 need curl
 need python3
@@ -337,7 +338,81 @@ print("PASS F5b")
 PY
 }
 
-ALL=(H1 H2 H3 H4 H5 F1 F2 F3 F4 F5)
+F6() {
+  section "F6 queue-wait SLA -> P1_DLQ (no time to process)"
+  # Occupy every worker with a long pinned job so the victim cannot be claimed in time.
+  curl -s "$BASE/api/v1/workers" > /tmp/f6-workers.json
+  python3 - <<'PY'
+import json, urllib.request, os, time
+base = os.environ["BASE"]
+workers = json.load(open("/tmp/f6-workers.json"))
+assert workers, "no workers configured"
+for w in workers:
+    body = {
+        "name": f"f6-block-{w['id']}",
+        "priority": "P1",
+        "scheduleType": "ONCE",
+        "workerId": w["id"],
+        "maxRetries": 0,
+        "timeoutMs": 30000,
+        "queueWaitTimeoutMs": 60000,
+        "payload": {"durationMs": 20000, "message": "blocking"},
+    }
+    req = urllib.request.Request(
+        f"{base}/api/v1/jobs",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req) as resp:
+        print("blocked", w["id"], resp.read().decode())
+
+# Wait until workers are busy (or timeout)
+for _ in range(30):
+    ws = json.load(urllib.request.urlopen(f"{base}/api/v1/workers"))
+    if all(not w.get("idle", True) for w in ws):
+        print("all workers busy")
+        break
+    time.sleep(0.2)
+else:
+    print("warning: not all workers reported busy; continuing anyway")
+PY
+
+  curl -s -X POST "$BASE/api/v1/jobs" -H 'Content-Type: application/json' -d '{
+    "name":"f6-dlq-victim",
+    "priority":"P1",
+    "scheduleType":"ONCE",
+    "maxRetries":0,
+    "timeoutMs":5000,
+    "queueWaitTimeoutMs":2000,
+    "payload":{"durationMs":50,"message":"should-dlq"}
+  }' | tee /tmp/f6.json
+  echo
+  RUN=$(json_field /tmp/f6.json runId)
+  if [[ -z "$RUN" ]]; then
+    echo "F6 victim submit failed"
+    exit 1
+  fi
+  wait_run_status "$RUN" "DLQ" 20
+  cp /tmp/wait-run.json /tmp/f6-status.json
+  curl -s "$BASE/api/v1/queues" | tee /tmp/f6-queues.json
+  echo
+  python3 - <<'PY'
+import json
+s = json.load(open("/tmp/f6-status.json"))
+assert s["status"] == "DLQ", s
+assert "no time to process" in (s.get("currentError") or ""), s
+queues = json.load(open("/tmp/f6-queues.json"))["queues"]
+dlq = next(q for q in queues if q["name"] == "P1_DLQ")
+ids = {j["jobId"] for j in dlq["jobs"]}
+run_id = s["jobId"]
+assert run_id in ids, (run_id, dlq)
+assert dlq["depth"] >= 1, dlq
+print("PASS F6 — victim in P1_DLQ:", run_id)
+PY
+}
+
+ALL=(H1 H2 H3 H4 H5 F1 F2 F3 F4 F5 F6)
 
 export BASE
 if [[ $# -eq 0 ]]; then
