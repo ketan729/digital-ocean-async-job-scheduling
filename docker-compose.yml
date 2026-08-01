@@ -1,0 +1,26 @@
+services:
+  backend:
+    build: ./backend
+    # Keep API reachable directly; UI goes through frontend on :80
+    ports:
+      - "8080:8080"
+    environment:
+      APP_CORS_ORIGINS: http://139.59.36.12,http://139.59.36.12:80,http://139.59.36.12:3000,http://139.59.36.12:8080,http://localhost,http://localhost:3000,http://localhost:5173
+      APP_WORKERS: w1,w2,w3
+      JAVA_TOOL_OPTIONS: "-XX:+UseContainerSupport -Xms32m -Xmx256m -XX:+UseSerialGC"
+      APP_DISPATCHER_ENABLED: "true"
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/api/v1/workers || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "80:80"
+    mem_limit: 64m
+    depends_on:
+      - backend
